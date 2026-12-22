@@ -12,6 +12,7 @@
 #include "esp_system.h"
 #include "esp_wifi.h"
 #include "esp_event.h"
+#include "esp_mac.h"
 #include "esp_log.h"
 #include "esp_sntp.h"
 #include "esp_netif.h"
@@ -158,7 +159,7 @@ static bool save_wifi_credentials(const char *ssid, const char *pass);
 static bool load_setup_code(char *code, size_t max_len);
 static bool save_setup_code(const char *code);
 static bool generate_setup_code(char *buf, size_t len);
-static void start_provisioning(void);
+static bool start_provisioning(void);
 static void stop_provisioning(void);
 static void provisioning_task(void *pvParameters);
 static esp_err_t prov_get_handler(httpd_req_t *req);
@@ -271,16 +272,56 @@ static void mqtt_event_handler(void *handler_args, esp_event_base_t base, int32_
     }
 }
 
+static bool net_stack_inited = false;
+static bool wifi_driver_inited = false;
+static esp_netif_t *sta_netif = NULL;
+static esp_netif_t *ap_netif = NULL;
+
+static void network_init_once(void)
+{
+    if (net_stack_inited) {
+        return;
+    }
+    ESP_ERROR_CHECK(esp_netif_init());
+    esp_err_t loop_ret = esp_event_loop_create_default();
+    if (loop_ret != ESP_OK && loop_ret != ESP_ERR_INVALID_STATE) {
+        ESP_ERROR_CHECK(loop_ret);
+    }
+    net_stack_inited = true;
+}
+
+static bool wifi_driver_ensure_inited(void)
+{
+    if (wifi_driver_inited) {
+        return true;
+    }
+    wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
+    esp_err_t ret = esp_wifi_init(&cfg);
+    if (ret == ESP_OK || ret == ESP_ERR_INVALID_STATE) {
+        wifi_driver_inited = true;
+        return true;
+    }
+    ESP_LOGE(TAG, "esp_wifi_init failed: %s", esp_err_to_name(ret));
+    return false;
+}
+
 static void wifi_init_sta(const char *ssid, const char *pass)
 {
-    wifi_event_group = xEventGroupCreate();
+    if (wifi_event_group == NULL) {
+        wifi_event_group = xEventGroupCreate();
+    }
 
-    ESP_ERROR_CHECK(esp_netif_init());
-    ESP_ERROR_CHECK(esp_event_loop_create_default());
-    esp_netif_create_default_wifi_sta();
+    network_init_once();
+    if (!sta_netif) {
+        sta_netif = esp_netif_create_default_wifi_sta();
+    }
 
-    wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
-    ESP_ERROR_CHECK(esp_wifi_init(&cfg));
+    if (!wifi_driver_ensure_inited()) {
+        if (wifi_event_group) {
+            xEventGroupSetBits(wifi_event_group, WIFI_FAIL_BIT);
+        }
+        return;
+    }
 
     ESP_ERROR_CHECK(esp_event_handler_instance_register(WIFI_EVENT, ESP_EVENT_ANY_ID,
                                                         &wifi_event_handler, NULL, &instance_any_id));
@@ -549,10 +590,39 @@ static bool generate_setup_code(char *buf, size_t len)
     return true;
 }
 
+static volatile uint8_t s_test_disc_reason = 0;
+static volatile bool s_test_disc_seen = false;
+
+static const char *wifi_disc_reason_str(uint8_t reason)
+{
+    switch (reason) {
+        case 1: return "UNSPECIFIED";
+        case 2: return "AUTH_EXPIRE";
+        case 3: return "AUTH_LEAVE";
+        case 4: return "ASSOC_EXPIRE";
+        case 5: return "ASSOC_TOOMANY";
+        case 6: return "NOT_AUTHED";
+        case 7: return "NOT_ASSOCED";
+        case 8: return "ASSOC_LEAVE";
+        case 9: return "ASSOC_NOT_AUTHED";
+        case 13: return "IE_INVALID";
+        case 14: return "MIC_FAILURE";
+        case 15: return "4WAY_HANDSHAKE_TIMEOUT";
+        case 16: return "GROUP_KEY_UPDATE_TIMEOUT";
+        case 23: return "802_1X_AUTH_FAILED";
+        case 200: return "BEACON_TIMEOUT";
+        case 201: return "NO_AP_FOUND";
+        case 202: return "AUTH_FAIL";
+        case 203: return "ASSOC_FAIL";
+        case 204: return "HANDSHAKE_TIMEOUT";
+        case 205: return "CONNECTION_FAIL";
+        default: return "UNKNOWN";
+    }
+}
+
 static void prov_test_event_handler(void* arg, esp_event_base_t event_base,
                                     int32_t event_id, void* event_data)
 {
-    (void)event_data;
     EventGroupHandle_t test_group = (EventGroupHandle_t)arg;
     if (!test_group) return;
 
@@ -560,12 +630,27 @@ static void prov_test_event_handler(void* arg, esp_event_base_t event_base,
         esp_wifi_connect();
     } else if (event_base == IP_EVENT && event_id == IP_EVENT_STA_GOT_IP) {
         xEventGroupSetBits(test_group, WIFI_CONNECTED_BIT);
+    } else if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_DISCONNECTED) {
+        if (event_data) {
+            wifi_event_sta_disconnected_t *d = (wifi_event_sta_disconnected_t *)event_data;
+            s_test_disc_reason = d->reason;
+            s_test_disc_seen = true;
+        }
     }
 }
 
 static esp_err_t test_sta_connection(const char *ssid, const char *pass)
 {
-    ESP_LOGI(TAG, "Testing STA connection to %s", ssid);
+    ESP_LOGI(TAG, "Testing STA connection");
+
+    network_init_once();
+    if (!sta_netif) {
+        sta_netif = esp_netif_create_default_wifi_sta();
+    }
+    if (!wifi_driver_ensure_inited()) {
+        ESP_LOGE(TAG, "STA test failed: WiFi driver unavailable");
+        return ESP_FAIL;
+    }
 
     wifi_config_t wifi_config = {
         .sta = {
@@ -593,6 +678,13 @@ static esp_err_t test_sta_connection(const char *ssid, const char *pass)
     ESP_ERROR_CHECK(esp_event_handler_instance_register(IP_EVENT, IP_EVENT_STA_GOT_IP,
                                                         &prov_test_event_handler, test_group, &test_instance_got_ip));
 
+    s_test_disc_seen = false;
+    s_test_disc_reason = 0;
+
+    esp_wifi_disconnect();
+    if (esp_wifi_set_mode(WIFI_MODE_APSTA) != ESP_OK) {
+        ESP_LOGW(TAG, "STA test: failed to keep APSTA mode");
+    }
     ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wifi_config));
     esp_wifi_connect();
 
@@ -614,7 +706,12 @@ static esp_err_t test_sta_connection(const char *ssid, const char *pass)
         ESP_LOGI(TAG, "Test connection successful");
         return ESP_OK;
     } else {
-        ESP_LOGE(TAG, "Test connection failed");
+        if (s_test_disc_seen) {
+            ESP_LOGW(TAG, "STA test failed: disconnect reason %s (%d)",
+                     wifi_disc_reason_str(s_test_disc_reason), s_test_disc_reason);
+        } else {
+            ESP_LOGE(TAG, "STA test failed: no IP within 20s, no disconnect event");
+        }
         return ESP_FAIL;
     }
 }
@@ -792,14 +889,20 @@ static esp_err_t prov_post_handler(httpd_req_t *req)
     return ESP_OK;
 }
 
-static void start_provisioning(void)
+static bool start_provisioning(void)
 {
     if (provisioning_active) {
-        return;
+        return prov_event_group != NULL;
     }
 
-    provisioning_active = true;
+    network_init_once();
+
     prov_event_group = xEventGroupCreate();
+    if (prov_event_group == NULL) {
+        ESP_LOGE(TAG, "Failed to create provisioning event group");
+        return false;
+    }
+    provisioning_active = true;
 
     ESP_LOGI(TAG, "Starting provisioning mode");
 
@@ -812,10 +915,25 @@ static void start_provisioning(void)
         instance_got_ip = NULL;
     }
 
-    uint8_t mac[6];
-    esp_wifi_get_mac(WIFI_IF_STA, mac);
+    esp_wifi_stop();
+
+    if (!wifi_driver_ensure_inited()) {
+        ESP_LOGE(TAG, "WiFi driver unavailable, provisioning AP cannot start");
+        return true;
+    }
+
+    uint8_t mac[6] = {0};
+    bool have_mac = (esp_wifi_get_mac(WIFI_IF_STA, mac) == ESP_OK);
+    if (!have_mac) {
+        have_mac = (esp_read_mac(mac, ESP_MAC_WIFI_STA) == ESP_OK);
+    }
     char ap_ssid[64];
-    snprintf(ap_ssid, sizeof(ap_ssid), "%s%02X%02X", WIFI_PROV_SSID_PREFIX, mac[4], mac[5]);
+    if (have_mac) {
+        snprintf(ap_ssid, sizeof(ap_ssid), "%s%02X%02X", WIFI_PROV_SSID_PREFIX, mac[4], mac[5]);
+    } else {
+        ESP_LOGW(TAG, "STA MAC unavailable, using fallback SSID suffix");
+        snprintf(ap_ssid, sizeof(ap_ssid), "%s0000", WIFI_PROV_SSID_PREFIX);
+    }
 
     char setup_code[32] = {0};
     if (!load_setup_code(setup_code, sizeof(setup_code)) || strlen(setup_code) < WIFI_PROV_AP_PASS_MIN) {
@@ -828,12 +946,7 @@ static void start_provisioning(void)
 #endif
         if (!generate_setup_code(setup_code, sizeof(setup_code)) || !save_setup_code(setup_code)) {
             ESP_LOGE(TAG, "Failed to generate/save setup code, cannot start provisioning AP");
-            provisioning_active = false;
-            if (prov_event_group) {
-                vEventGroupDelete(prov_event_group);
-                prov_event_group = NULL;
-            }
-            return;
+            return false;
         } else {
             ESP_LOGI(TAG, "Generated new setup code for provisioning AP");
         }
@@ -859,26 +972,19 @@ static void start_provisioning(void)
         strncpy((char *)ap_config.ap.password, setup_code, sizeof(ap_config.ap.password) - 1);
     } else {
         ESP_LOGE(TAG, "Setup code too short, cannot start open AP");
-        provisioning_active = false;
-        if (prov_event_group) {
-            vEventGroupDelete(prov_event_group);
-            prov_event_group = NULL;
-        }
-        return;
+        return false;
     }
 
-    esp_netif_create_default_wifi_ap();
+    if (!ap_netif) {
+        ap_netif = esp_netif_create_default_wifi_ap();
+    }
+    if (!sta_netif) {
+        sta_netif = esp_netif_create_default_wifi_sta();
+    }
 
-    wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
-    esp_err_t init_ret = esp_wifi_init(&cfg);
-    if (init_ret != ESP_OK && init_ret != ESP_ERR_WIFI_MODE) {
-        ESP_LOGE(TAG, "Failed to init WiFi for provisioning: %s", esp_err_to_name(init_ret));
-        provisioning_active = false;
-        if (prov_event_group) {
-            vEventGroupDelete(prov_event_group);
-            prov_event_group = NULL;
-        }
-        return;
+    if (!wifi_driver_ensure_inited()) {
+        ESP_LOGE(TAG, "Failed to init WiFi for provisioning");
+        return false;
     }
 
     esp_err_t ret = esp_wifi_set_mode(WIFI_MODE_APSTA);
@@ -930,6 +1036,7 @@ static void start_provisioning(void)
     } else {
         ESP_LOGE(TAG, "Failed to start provisioning HTTP server");
     }
+    return true;
 }
 
 static void stop_provisioning(void)
@@ -952,7 +1059,6 @@ static void stop_provisioning(void)
     }
 
     esp_wifi_stop();
-    esp_wifi_deinit();
     if (instance_any_id) {
         esp_event_handler_instance_unregister(WIFI_EVENT, ESP_EVENT_ANY_ID, instance_any_id);
         instance_any_id = NULL;
@@ -961,14 +1067,29 @@ static void stop_provisioning(void)
         esp_event_handler_instance_unregister(IP_EVENT, IP_EVENT_STA_GOT_IP, instance_got_ip);
         instance_got_ip = NULL;
     }
-    esp_event_loop_delete_default();
 }
 
 static void provisioning_task(void *pvParameters)
 {
     (void)pvParameters;
 
-    start_provisioning();
+    if (!start_provisioning() || prov_event_group == NULL) {
+        ESP_LOGE(TAG, "Provisioning startup failed, keeping safety tasks alive");
+        int retries = 0;
+        while (prov_event_group == NULL && retries < 3) {
+            vTaskDelay(pdMS_TO_TICKS(5000));
+            retries++;
+            if (start_provisioning() && prov_event_group != NULL) {
+                break;
+            }
+        }
+        if (prov_event_group == NULL) {
+            ESP_LOGE(TAG, "Provisioning unavailable, local safety features continue");
+            while (1) {
+                vTaskDelay(pdMS_TO_TICKS(60000));
+            }
+        }
+    }
 
     EventBits_t bits = xEventGroupWaitBits(prov_event_group,
                                            PROV_CRED_RECV_BIT | PROV_TIMEOUT_BIT,
@@ -1580,6 +1701,8 @@ void app_main(void)
     save_nvs_state();
 
     command_queue = xQueueCreate(10, sizeof(command_t));
+
+    network_init_once();
 
     char sta_ssid[64] = {0};
     char sta_pass[128] = {0};

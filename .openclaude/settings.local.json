@@ -1,0 +1,18 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(rm -f data.test.db)",
+      "Bash(timeout 90 npm test)",
+      "Bash(echo \"EXIT=$?\")",
+      "Bash(printf 'passes: ')",
+      "Read(//tmp/**)",
+      "Bash(timeout 20 node why.mjs)",
+      "Bash(timeout 60 npm test)",
+      "Bash(echo EXIT=$?)",
+      "Bash(echo \"npm test exit code: $?\")",
+      "Bash(node --check public/index.html)",
+      "Bash(timeout 90 node test/dashboard-phase0.mjs)",
+      "Bash(echo \"EXIT=$PIPESTATUS[0]\")"
+    ]
+  }
+}

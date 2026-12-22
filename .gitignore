@@ -1,6 +1,15 @@
-node_modules/
-.env
-npm-debug.log
-yarn-error.log
-.DS_Store
-*.log
+.venv/
+**/.pio/
+**/node_modules/
+server/.env
+server/.env.production
+server/data.db
+server/.data.db.tmp
+server/public/_script_tmp.js
+firmware/sdkconfig.pir_test
+
+# Nested repository bookkeeping (must never be committed into the root repo)
+server/.git/
+# Local firmware credentials - keep secrets out of source control
+firmware/include/app_config.h
+.vscode/
